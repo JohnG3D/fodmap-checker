@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════
-// FODMAP Checker — App Logic
+// FODMAP Checker — App Logic v2
 // ═══════════════════════════════════════
 
 (function () {
@@ -16,6 +16,11 @@
   const resultsCount = document.getElementById("results-count");
   const foodList = document.getElementById("food-list");
   const filterPills = document.querySelectorAll(".filter-pill");
+  const favoritesSection = document.getElementById("favorites-section");
+  const favoritesList = document.getElementById("favorites-list");
+  const recentSection = document.getElementById("recent-section");
+  const recentChips = document.getElementById("recent-chips");
+  const installBanner = document.getElementById("install-banner");
 
   // Scan
   const btnCamera = document.getElementById("btn-camera");
@@ -45,18 +50,85 @@
   let currentCategory = null;
   let currentResults = [];
   let cameraStream = null;
+  let deferredInstallPrompt = null;
+
+  // ── Storage Helpers ───────────────────
+  function getFavorites() {
+    try { return JSON.parse(localStorage.getItem("fodmap_favs") || "[]"); }
+    catch { return []; }
+  }
+  function saveFavorites(favs) {
+    localStorage.setItem("fodmap_favs", JSON.stringify(favs));
+  }
+  function toggleFavorite(foodName) {
+    let favs = getFavorites();
+    if (favs.includes(foodName)) {
+      favs = favs.filter((f) => f !== foodName);
+    } else {
+      favs.unshift(foodName);
+      if (favs.length > 30) favs.pop();
+    }
+    saveFavorites(favs);
+    renderFavoritesSection();
+  }
+  function isFavorite(foodName) {
+    return getFavorites().includes(foodName);
+  }
+
+  function getRecents() {
+    try { return JSON.parse(localStorage.getItem("fodmap_recent") || "[]"); }
+    catch { return []; }
+  }
+  function addRecent(query) {
+    let recents = getRecents();
+    recents = recents.filter((r) => r.toLowerCase() !== query.toLowerCase());
+    recents.unshift(query);
+    if (recents.length > 8) recents.pop();
+    localStorage.setItem("fodmap_recent", JSON.stringify(recents));
+  }
 
   // ── Initialize ────────────────────────
   function init() {
     renderCategories();
+    renderFavoritesSection();
+    renderRecentsSection();
     renderFodmapGuide();
     bindEvents();
+    setupInstallPrompt();
+  }
+
+  // ── PWA Install Prompt ────────────────
+  function setupInstallPrompt() {
+    window.addEventListener("beforeinstallprompt", (e) => {
+      e.preventDefault();
+      deferredInstallPrompt = e;
+      installBanner.classList.add("visible");
+    });
+
+    installBanner.addEventListener("click", async () => {
+      if (!deferredInstallPrompt) return;
+      deferredInstallPrompt.prompt();
+      const result = await deferredInstallPrompt.userChoice;
+      deferredInstallPrompt = null;
+      installBanner.classList.remove("visible");
+    });
+
+    window.addEventListener("appinstalled", () => {
+      installBanner.classList.remove("visible");
+    });
   }
 
   // ── Event Bindings ────────────────────
   function bindEvents() {
     // Search
-    searchInput.addEventListener("input", onSearch);
+    let searchTimeout;
+    searchInput.addEventListener("input", () => {
+      clearTimeout(searchTimeout);
+      searchTimeout = setTimeout(onSearch, 150);
+    });
+    searchInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { clearTimeout(searchTimeout); onSearch(); }
+    });
     clearBtn.addEventListener("click", () => {
       searchInput.value = "";
       clearBtn.classList.remove("visible");
@@ -120,10 +192,43 @@
     });
   }
 
+  function renderFavoritesSection() {
+    const favs = getFavorites();
+    if (favs.length === 0) {
+      favoritesSection.style.display = "none";
+      return;
+    }
+    favoritesSection.style.display = "";
+    const favFoods = favs.map((name) => FODMAP_DB.find((f) => f.name === name)).filter(Boolean);
+    favoritesList.innerHTML = favFoods.slice(0, 5).map((food) => buildFoodCardHtml(food)).join("");
+    bindFoodCardEvents(favoritesList);
+  }
+
+  function renderRecentsSection() {
+    const recents = getRecents();
+    if (recents.length === 0) {
+      recentSection.style.display = "none";
+      return;
+    }
+    recentSection.style.display = "";
+    recentChips.innerHTML = recents.map(
+      (q) => `<span class="recent-chip" data-query="${escapeHtml(q)}">${escapeHtml(q)}</span>`
+    ).join("");
+
+    recentChips.querySelectorAll(".recent-chip").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        searchInput.value = chip.dataset.query;
+        searchInput.dispatchEvent(new Event("input"));
+      });
+    });
+  }
+
   function showCategories() {
     categoryView.style.display = "";
     resultsView.style.display = "none";
     currentCategory = null;
+    renderFavoritesSection();
+    renderRecentsSection();
   }
 
   function showCategory(catId) {
@@ -159,12 +264,33 @@
     Object.values(views).forEach((v) => (v.style.display = "none"));
     views.browse.style.display = "";
 
-    currentResults = FODMAP_DB.filter((f) =>
-      f.name.toLowerCase().includes(q) ||
-      f.category.toLowerCase().includes(q) ||
-      f.notes.toLowerCase().includes(q)
-    );
-    currentResults.sort(sortFoods);
+    // Save to recents if 3+ chars
+    if (q.length >= 3) addRecent(searchInput.value.trim());
+
+    // Score-based search for better relevance
+    const scored = FODMAP_DB.map((f) => {
+      let score = 0;
+      const name = f.name.toLowerCase();
+      const baseName = name.split("(")[0].trim();
+
+      // Exact match
+      if (baseName === q) score += 100;
+      // Starts with query
+      else if (baseName.startsWith(q)) score += 80;
+      // Word starts with query
+      else if (new RegExp("\\b" + escapeRegex(q)).test(name)) score += 60;
+      // Contains query
+      else if (name.includes(q)) score += 40;
+      // Notes/category match
+      else if (f.notes.toLowerCase().includes(q) || f.category.toLowerCase().includes(q)) score += 20;
+      // Swap field match
+      else if (f.swap && f.swap.toLowerCase().includes(q)) score += 10;
+
+      return { food: f, score };
+    }).filter((s) => s.score > 0);
+
+    scored.sort((a, b) => b.score - a.score || sortFoods(a.food, b.food));
+    currentResults = scored.map((s) => s.food);
 
     resultsTitle.textContent = `Search: "${searchInput.value.trim()}"`;
     activeFilter = "all";
@@ -185,6 +311,68 @@
 
   // ── Render Food List ──────────────────
 
+  function buildFoodCardHtml(food) {
+    const favActive = isFavorite(food.name) ? "active" : "";
+
+    const typesHtml = food.types.length > 0
+      ? `<div class="fodmap-tags">${food.types.map((t) => {
+          const info = FODMAP_TYPES[t] || { icon: "⚠️", name: t };
+          return `<span class="fodmap-tag">${info.icon} ${info.name}</span>`;
+        }).join("")}</div>`
+      : "";
+
+    const notesHtml = food.notes
+      ? `<div class="notes">💡 ${escapeHtml(food.notes)}</div>`
+      : "";
+
+    const swapHtml = food.swap
+      ? `<div class="swap-box"><div class="swap-label">🔄 Try Instead:</div>${escapeHtml(food.swap)}</div>`
+      : "";
+
+    const servingRow = food.serving
+      ? `<div class="detail-row"><span class="label">Safe serving:</span><span class="value">${escapeHtml(food.serving)}</span></div>`
+      : "";
+
+    return `
+      <div class="food-card ${food.level}" data-name="${escapeAttr(food.name)}">
+        <div class="food-top">
+          <span class="food-name">${escapeHtml(food.name)}</span>
+          <div style="display:flex;align-items:center;gap:4px;">
+            <button class="fav-btn ${favActive}" data-fav="${escapeAttr(food.name)}" title="Add to favorites">${favActive ? "❤️" : "🤍"}</button>
+            <span class="badge ${food.level}">${food.level === "low" ? "✅ Low" : food.level === "moderate" ? "⚠️ Moderate" : "🚫 High"}</span>
+          </div>
+        </div>
+        <div class="food-detail">
+          <div class="detail-row"><span class="label">Category:</span><span class="value">${escapeHtml(food.category)}</span></div>
+          ${servingRow}
+          ${typesHtml}
+          ${notesHtml}
+          ${swapHtml}
+        </div>
+      </div>`;
+  }
+
+  function bindFoodCardEvents(container) {
+    container.querySelectorAll(".food-card").forEach((card) => {
+      card.addEventListener("click", (e) => {
+        // Don't expand if clicking favorite button
+        if (e.target.closest(".fav-btn")) return;
+        card.classList.toggle("expanded");
+      });
+    });
+    container.querySelectorAll(".fav-btn").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const name = btn.dataset.fav;
+        toggleFavorite(name);
+        // Update button state
+        const isNowFav = isFavorite(name);
+        btn.textContent = isNowFav ? "❤️" : "🤍";
+        btn.classList.toggle("active", isNowFav);
+      });
+    });
+  }
+
   function renderFoodList(items) {
     const filtered = activeFilter === "all" ? items : items.filter((f) => f.level === activeFilter);
     resultsCount.textContent = `${filtered.length} item${filtered.length !== 1 ? "s" : ""}`;
@@ -198,41 +386,8 @@
       return;
     }
 
-    foodList.innerHTML = filtered.map((food, i) => {
-      const typesHtml = food.types.length > 0
-        ? `<div class="fodmap-tags">${food.types.map((t) => {
-            const info = FODMAP_TYPES[t] || { icon: "⚠️", name: t };
-            return `<span class="fodmap-tag">${info.icon} ${info.name}</span>`;
-          }).join("")}</div>`
-        : "";
-
-      const notesHtml = food.notes
-        ? `<div class="notes">💡 ${escapeHtml(food.notes)}</div>`
-        : "";
-
-      const servingRow = food.serving
-        ? `<div class="detail-row"><span class="label">Safe serving:</span><span class="value">${escapeHtml(food.serving)}</span></div>`
-        : "";
-
-      return `
-        <div class="food-card ${food.level}" data-idx="${i}">
-          <div class="food-top">
-            <span class="food-name">${escapeHtml(food.name)}</span>
-            <span class="badge ${food.level}">${food.level === "low" ? "✅ Low" : food.level === "moderate" ? "⚠️ Moderate" : "🚫 High"}</span>
-          </div>
-          <div class="food-detail">
-            <div class="detail-row"><span class="label">Category:</span><span class="value">${escapeHtml(food.category)}</span></div>
-            ${servingRow}
-            ${typesHtml}
-            ${notesHtml}
-          </div>
-        </div>`;
-    }).join("");
-
-    // Expand/collapse
-    foodList.querySelectorAll(".food-card").forEach((card) => {
-      card.addEventListener("click", () => card.classList.toggle("expanded"));
-    });
+    foodList.innerHTML = filtered.map((food) => buildFoodCardHtml(food)).join("");
+    bindFoodCardEvents(foodList);
   }
 
   // ── Tab: Scan ─────────────────────────
@@ -444,7 +599,7 @@
             <div>
               <div class="ing-name">${escapeHtml(r.name)}</div>
               ${r.tip ? `<div class="ing-info">${escapeHtml(r.tip)}</div>` : ""}
-              ${r.fodmap && r.fodmap !== "—" ? `<div class="ing-info">FODMAP type: ${escapeHtml(r.fodmap)}</div>` : ""}
+              ${r.fodmap && r.fodmap !== "—" && r.fodmap !== "none" ? `<div class="ing-info">FODMAP type: ${escapeHtml(r.fodmap)}</div>` : ""}
             </div>
           </div>
         `).join("")}
@@ -457,22 +612,6 @@
       ` : ""}
     `;
     scanResults.classList.add("active");
-  }
-
-  // ── Tab: Guide ────────────────────────
-
-  function renderFodmapGuide() {
-    const container = document.getElementById("fodmap-types-list");
-    container.innerHTML = Object.values(FODMAP_TYPES).map(
-      (t) => `
-      <div class="fodmap-type-card">
-        <div class="type-icon">${t.icon}</div>
-        <div>
-          <div class="type-name">${t.full}</div>
-          <div class="type-desc">${t.description}</div>
-        </div>
-      </div>`
-    ).join("");
   }
 
   // ── Food Matching (precise) ────────────
@@ -500,7 +639,6 @@
       if (ing === fn) return food;
 
       // Ingredient contains the full base name as a word boundary match
-      // e.g. "garlic powder" contains "garlic" but "water" shouldn't match "watermelon"
       const wordPattern = new RegExp("\\b" + escapeRegex(baseName) + "\\b");
       if (baseName.length >= 4 && wordPattern.test(ing)) {
         const score = baseName.length;
@@ -524,8 +662,20 @@
     return bestMatch;
   }
 
-  function escapeRegex(str) {
-    return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // ── Tab: Guide ────────────────────────
+
+  function renderFodmapGuide() {
+    const container = document.getElementById("fodmap-types-list");
+    container.innerHTML = Object.values(FODMAP_TYPES).map(
+      (t) => `
+      <div class="fodmap-type-card">
+        <div class="type-icon">${t.icon}</div>
+        <div>
+          <div class="type-name">${t.full}</div>
+          <div class="type-desc">${t.description}</div>
+        </div>
+      </div>`
+    ).join("");
   }
 
   // ── Utility ───────────────────────────
@@ -534,6 +684,14 @@
     const div = document.createElement("div");
     div.textContent = str;
     return div.innerHTML;
+  }
+
+  function escapeAttr(str) {
+    return str.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/'/g, "&#39;").replace(/</g, "&lt;");
+  }
+
+  function escapeRegex(str) {
+    return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   }
 
   // ── Boot ──────────────────────────────
